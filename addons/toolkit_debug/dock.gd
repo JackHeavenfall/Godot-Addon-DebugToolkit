@@ -6,6 +6,7 @@ const CONFIG_PATH := "user://toolkit_debug.cfg"
 var _cfg := ConfigFile.new()
 
 func _ready() -> void:
+	custom_minimum_size.y = 220 * EditorInterface.get_editor_scale()
 	refresh()
 
 func refresh() -> void:
@@ -95,4 +96,5 @@ func _collect_node_scripts(path: String, out: Array[String]) -> void:
 	dir.list_dir_end()
 
 func _is_excluded(path: String) -> bool:
-	return path.begins_with("res://addons") or path.begins_with("res://.godot")
+	var own: String = get_script().resource_path.get_base_dir()
+	return path == own or path.begins_with("res://addons") or path.begins_with("res://.godot")

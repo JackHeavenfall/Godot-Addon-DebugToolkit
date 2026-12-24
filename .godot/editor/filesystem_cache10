@@ -1,0 +1,11 @@
+6d3b77f294a95ad2bb592a87da89201d
+::res://::1798094234
+icon.svg::CompressedTexture2D::8214502719700541062::1798050423::1798094234::1::::<><><>0<>0<>af6eccaa0ebcd2f192686c294b1fbf33<>res://.godot/imported/icon.svg-218a8f2b3041327d8a5756f3a245f83b.ctex::
+README.md::TextFile::-1::1798093870::0::1::::<><><>0<>0<><>::
+::res://addons/::1798050900
+::res://addons/DebugToolkit/::1798094184
+debug.gd::GDScript::6088201124645233913::1798093870::0::1::::<>Node<><>0<>0<><>::
+dock.gd::GDScript::6555355136993657954::1798093870::0::1::::<>VBoxContainer<><>0<>1<><>::
+inspector_plugin.gd::GDScript::5867086870612805602::1798093870::0::1::::<>EditorInspectorPlugin<><>0<>1<><>::
+plugin.cfg::TextFile::-1::1798093870::0::1::::<><><>0<>0<><>::
+plugin.gd::GDScript::3856523620564679056::1798093870::0::1::::<>EditorPlugin<><>0<>1<><>::

@@ -1,9 +1,29 @@
 # Toolkit Debug
 
-A portable debug toolkit for Godot 4.4+. Drop the folder into any project,
+A portable debug toolkit for Godot 4.8+. Drop the folder into any project,
 enable the plugin, and get property watchers, a HUD overlay, hotkeys, an
 inspector toggle, a dock panel, and automatic discovery of Resources — with
 no code changes required in the scripts being debugged.
+
+**Status: early version (0.1.0).** Tested on Godot 4.8 on Linux with a small
+demo. Parts of the code and documentation were written with AI (Claude).
+
+Not built yet: state snapshots, error capture, UI state capture, the in-game
+window and a simpler dock.
+
+![HUD over the demo game](screenshots/hud.png)
+
+## Try the demo
+
+Open this repository as a Godot project, press **F5** and tick **Autoplay**.
+
+A sample log line:
+
+```json
+{"v":1,"seq":10,"frame":3,"event":"change","source":"/root/Main","prop":"inventory","old":[],"new":["key"]}
+```
+
+(Shortened. Real lines also carry `session`, `t_ms`, `level`, `category` and `msg`.)
 
 ---
 
@@ -23,25 +43,16 @@ no code changes required in the scripts being debugged.
 
 ## Installation
 
-### Plugin (recommended)
-
-1. Copy `addons/toolkit_debug/` into the project.
+1. Copy `addons/toolkit_debug/` into your project.
 2. **Project → Project Settings → Plugins → Toolkit Debug → Enable.**
-3. If `Debug` does not resolve immediately, reload the project once
-   (**Project → Reload Current Project**). The plugin registers the autoload
-   on first enable.
+3. If `Debug` does not resolve, use **Project → Reload Current Project**.
 
-The plugin resolves the autoload path from its own location, so the folder
-can live anywhere under `addons/` without editing any file.
+The project must not already have another autoload named `Debug`.
 
-### Manual autoload (no editor integration)
+## Uninstall
 
-1. Copy `debug.gd` anywhere into the project, for example `res://autoload/debug.gd`.
-2. **Project → Project Settings → Autoload →** add `Debug` → `res://autoload/debug.gd`
-   with the `*` prefix enabled.
-
-This skips the inspector checkbox and the dock panel but keeps the runtime
-autoload, the HUD, the hotkeys, and the full API.
+Disable the plugin (this removes the `Debug` autoload), then delete the folder.
+Remove your `Debug.` calls, or those scripts will no longer compile.
 
 ---
 
@@ -204,6 +215,18 @@ given key bound.
 
 ---
 
+## Log files
+
+Debug builds write one JSON Lines file per run to `user://debug_logs/` and keep
+the last 5. In the editor, **Project → Open User Data Folder** leads there.
+
+Events: `session_start`, `watch_start`, `initial`, `change`, `message`,
+`signal`, `watch_end`, `session_end`. Every line has `v`, `session`, `seq`, `t_ms`,
+`frame`, `level`, `category` and `event`. The category mask filters only the
+console and HUD, not the file. The master switch stops both.
+
+---
+
 ## Configuration
 
 Settings live at `user://toolkit_debug.cfg`. The dock edits it; the game
@@ -300,8 +323,7 @@ Properties in the list are watched instead of all script variables when
 
 ## Requirements
 
-- Godot 4.4 or later. Older versions are not supported — the plugin uses
-  `EditorDock` and `add_dock`.
+- Godot 4.8 or later.
 - No external dependencies.
 
 ---
@@ -318,12 +340,13 @@ Properties in the list are watched instead of all script variables when
   the buffer is full.
 - **Watchers hold weak references to the watched object.** Freeing the
   object cleans itself up on the next tick without any explicit call.
-- **Config is per-machine, not per-project.** The file lives at
-  `user://toolkit_debug.cfg` and is shared across projects on the same
-  machine. Delete it to reset.
+- **Config is per-project.** `user://` is separate for each project name.
+- **Calls made while the master switch is off are ignored**, including `attach()`.
+- **The HUD can block clicks** on the game UI beneath it.
+- **Changes that revert within one frame are missed.** Use `Debug.log()` for those.
 
 ---
 
 ## License
 
-MIT. See `LICENSE`.
+MIT. See `addons/toolkit_debug/LICENSE`.

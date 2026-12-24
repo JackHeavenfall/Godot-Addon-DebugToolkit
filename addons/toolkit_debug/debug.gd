@@ -25,6 +25,11 @@ const CAT_ALL := 0xFFFF
 const CONFIG_PATH := "user://toolkit_debug.cfg"
 const LOG_RING := 4096
 const RESOURCE_SCAN_INTERVAL := 0.5
+const LOG_DIR := "user://debug_logs"
+const LOG_KEEP := 5
+const LOG_FLUSH_INTERVAL := 1.0
+const SCHEMA_VERSION := 1
+const MAX_DEPTH := 16
 
 const HOTKEYS := {
 	"debug_toggle_all": KEY_F1,
@@ -65,6 +70,12 @@ var _frame_accum: float = 0.0
 var _frame_count: int = 0
 var _resource_scan_accum: float = 0.0
 
+var _file: FileAccess
+var _file_failed: bool = false
+var _session: String = ""
+var _seq: int = 0
+var _flush_accum: float = 0.0
+
 # =====================================================================
 # Lifecycle
 # =====================================================================
@@ -93,7 +104,18 @@ func _process(delta: float) -> void:
 	if _resource_scan_accum >= RESOURCE_SCAN_INTERVAL:
 		_resource_scan_accum = 0.0
 		_scan_resources()
+	_flush_accum += delta
+	if _flush_accum >= LOG_FLUSH_INTERVAL:
+		_flush_accum = 0.0
+		if _file:
+			_file.flush()
 	_refresh_hud()
+
+func _exit_tree() -> void:
+	if _file:
+		_write("session_end", {})
+		_file.close()
+		_file = null
 
 func _unhandled_input(event: InputEvent) -> void:
 	if not (event is InputEventKey) or not event.pressed or event.echo:
@@ -116,8 +138,8 @@ func _unhandled_input(event: InputEvent) -> void:
 # Public API
 # =====================================================================
 
+## One-liner: Debug.attach(self) from any script.
 func attach(obj: Object, props: Array = [], category: int = Category.GENERAL) -> void:
-	"""One-liner: Debug.attach(self) from any script."""
 	watch(obj, props, [], category)
 
 func watch(obj: Object, props: Array = [], signals: Array = [], category: int = Category.GENERAL) -> void:
@@ -125,6 +147,11 @@ func watch(obj: Object, props: Array = [], signals: Array = [], category: int = 
 		return
 	var id := obj.get_instance_id()
 	if _watchers.has(id):
+		# Already watched (for example by auto-discovery): still add new signals.
+		var existing: Dictionary = _watchers[id]
+		for sig in signals:
+			if obj.has_signal(sig) and not existing.conns.has(sig):
+				_connect_signal(obj, existing, sig)
 		return
 
 	var watch_props := props.duplicate()
@@ -141,6 +168,7 @@ func watch(obj: Object, props: Array = [], signals: Array = [], category: int = 
 		"signals": signals.duplicate(),
 		"conns": {},
 		"category": category,
+		"label": _label(obj),
 	}
 	_watchers[id] = entry
 	_watcher_order.append(id)
@@ -150,6 +178,7 @@ func watch(obj: Object, props: Array = [], signals: Array = [], category: int = 
 			_connect_signal(obj, entry, sig)
 
 	watch_started.emit(obj)
+	_write("watch_start", {"source": _label(obj)}, category)
 	if verbose:
 		_log("[Debug] watch %s  props=%s  signals=%s" % [_label(obj), watch_props, signals], category)
 
@@ -168,6 +197,7 @@ func unwatch(obj: Object) -> void:
 				o.disconnect(sig, c)
 	_watchers.erase(id)
 	_watcher_order.erase(id)
+	_write("watch_end", {"source": _label(obj)})
 	watch_ended.emit(obj)
 
 func set_enabled(v: bool) -> void:
@@ -205,9 +235,13 @@ func clear_log() -> void:
 # Logging
 # =====================================================================
 
-func _log(msg: String, category: int = Category.GENERAL) -> void:
+func _log(msg: String, category: int = Category.GENERAL, event: String = "message", data: Dictionary = {}) -> void:
 	if not enabled:
 		return
+	# The file keeps every category. The mask only filters the console and HUD.
+	var fields := data.duplicate()
+	fields["msg"] = msg
+	_write(event, fields, category)
 	if category != Category.GENERAL and (categories & category) == 0:
 		return
 	var entry := {
@@ -222,9 +256,112 @@ func _log(msg: String, category: int = Category.GENERAL) -> void:
 	log_added.emit(entry)
 	print("[%7.2f] %s" % [entry.time / 1000.0, msg])
 
+# =====================================================================
+# Log file (JSON Lines, one file per run, debug builds only)
+# =====================================================================
+
+func _open_log() -> void:
+	if _file or _file_failed or not OS.is_debug_build():
+		return
+	DirAccess.make_dir_recursive_absolute(LOG_DIR)
+	_session = "%s_%d" % [Time.get_datetime_string_from_system().replace(":", "-"), OS.get_process_id()]
+	_file = FileAccess.open(LOG_DIR.path_join("run_%s.jsonl" % _session), FileAccess.WRITE)
+	if _file == null:
+		_file_failed = true
+		push_warning("[Toolkit Debug] Could not open the log file.")
+		return
+	_prune_logs()
+	_write("session_start", {
+		"engine": Engine.get_version_info().string,
+		"game": ProjectSettings.get_setting("application/config/name", ""),
+		"game_version": ProjectSettings.get_setting("application/config/version", ""),
+		"settings": {
+			"watch_by_default": watch_by_default,
+			"watch_resources": watch_resources,
+			"categories": categories,
+		},
+	})
+
+func _prune_logs() -> void:
+	var runs: Array[String] = []
+	for f in DirAccess.get_files_at(LOG_DIR):
+		if f.begins_with("run_") and f.ends_with(".jsonl"):
+			runs.append(f)
+	runs.sort()
+	for i in maxi(0, runs.size() - LOG_KEEP):
+		DirAccess.remove_absolute(LOG_DIR.path_join(runs[i]))
+
+func _write(event: String, fields: Dictionary, category: int = Category.GENERAL) -> void:
+	if not enabled:
+		return
+	_open_log()
+	if _file == null:
+		return
+	_seq += 1
+	var cat_name = Category.find_key(category)
+	var line := {
+		"v": SCHEMA_VERSION,
+		"session": _session,
+		"seq": _seq,
+		"t_ms": Time.get_ticks_msec(),
+		"frame": Engine.get_process_frames(),
+		"level": "info",
+		"category": cat_name if cat_name != null else category,
+		"event": event,
+	}
+	line.merge(fields)
+	_file.store_line(JSON.stringify(line, "", false))
+
+func _jsonable(v, depth: int = 0):
+	if depth > MAX_DEPTH:
+		return "<too deep>"
+	match typeof(v):
+		TYPE_NIL, TYPE_BOOL, TYPE_INT, TYPE_STRING:
+			return v
+		TYPE_FLOAT:
+			if is_finite(v):
+				return v
+			return str(v)
+		TYPE_STRING_NAME, TYPE_NODE_PATH:
+			return str(v)
+		TYPE_OBJECT:
+			if not is_instance_valid(v):
+				if str(v) == "<Freed Object>":
+					return "<freed>"
+				return null
+			return _label(v)
+		TYPE_DICTIONARY:
+			var d := {}
+			for k in v:
+				d[str(_jsonable(k, depth + 1))] = _jsonable(v[k], depth + 1)
+			return d
+	if typeof(v) >= TYPE_ARRAY:
+		var a := []
+		for item in v:
+			a.append(_jsonable(item, depth + 1))
+		return a
+	return str(v)
+
+# Containers are shared by reference, so keep a real copy to compare against.
+func _copy(v, depth: int = 0):
+	if depth > MAX_DEPTH:
+		return null
+	if typeof(v) == TYPE_ARRAY or typeof(v) == TYPE_DICTIONARY:
+		var out = v.duplicate()
+		var keys = range(out.size()) if typeof(v) == TYPE_ARRAY else out.keys()
+		for k in keys:
+			if typeof(v[k]) >= TYPE_DICTIONARY:
+				out[k] = _copy(v[k], depth + 1)
+		return out
+	if typeof(v) > TYPE_ARRAY:
+		return v.duplicate()
+	return v
+
 func _label(obj: Object) -> String:
 	if obj is Node and (obj as Node).is_inside_tree():
 		return str((obj as Node).get_path())
+	if obj is Resource and obj.resource_path != "":
+		return obj.resource_path
 	return str(obj)
 
 # =====================================================================
@@ -242,48 +379,56 @@ func _tick_watchers() -> void:
 		if obj == null:
 			_watchers.erase(id)
 			_watcher_order.remove_at(i)
+			_write("watch_end", {"source": entry.label})
 			continue
 
 		var current := _capture(obj, entry.props)
-		if not entry.ready:
-			entry.snapshot = current
-			entry.ready = true
-			continue
-
+		entry.label = _label(obj)
 		for k in current:
-			if not entry.snapshot.has(k):
-				_log("[Debug] %s.%s = %s" % [_label(obj), k, current[k]], entry.category)
-			elif not _deep_equal(entry.snapshot[k], current[k]):
-				_log("[Debug] %s.%s: %s -> %s" % [_label(obj), k, entry.snapshot[k], current[k]], entry.category)
-		entry.snapshot = current
+			var value = current[k]
+			if not entry.ready:
+				_write("initial", {"source": entry.label, "prop": k, "new": _jsonable(value)}, entry.category)
+			elif not entry.snapshot.has(k) or not _deep_equal(entry.snapshot[k], value):
+				var old = entry.snapshot.get(k)
+				var before = _jsonable(old)
+				if typeof(old) == TYPE_OBJECT and str(old) == "<Freed Object>":
+					before = "<object>"
+				var after = _jsonable(value)
+				_log("[Debug] %s.%s: %s -> %s" % [entry.label, k, before, after], entry.category,
+					"change", {"source": entry.label, "prop": k, "old": before, "new": after})
+		entry.snapshot = _copy(current)
+		entry.ready = true
 
 func _capture(obj: Object, props: Array) -> Dictionary:
-	var out := {}
-	if props.is_empty():
+	var names := props
+	if names.is_empty():
+		names = []
 		for p in obj.get_property_list():
 			if p.usage & PROPERTY_USAGE_SCRIPT_VARIABLE:
-				var v = obj.get(p.name)
-				out[p.name] = null if (v is Object and not is_instance_valid(v)) else v
-	else:
-		for p in props:
-			out[p] = obj.get(p)
+				names.append(p.name)
+	var out := {}
+	for p in names:
+		var v = obj.get(p)
+		out[p] = "<freed>" if (typeof(v) == TYPE_OBJECT and str(v) == "<Freed Object>") else v
 	return out
 
-func _deep_equal(a, b) -> bool:
+func _deep_equal(a, b, depth: int = 0) -> bool:
 	if typeof(a) != typeof(b):
 		return false
+	if depth > MAX_DEPTH:
+		return true
 	if a is Array:
 		if a.size() != b.size():
 			return false
 		for i in a.size():
-			if not _deep_equal(a[i], b[i]):
+			if not _deep_equal(a[i], b[i], depth + 1):
 				return false
 		return true
 	if a is Dictionary:
 		if a.size() != b.size():
 			return false
 		for k in a:
-			if not b.has(k) or not _deep_equal(a[k], b[k]):
+			if not b.has(k) or not _deep_equal(a[k], b[k], depth + 1):
 				return false
 		return true
 	return a == b
@@ -291,11 +436,12 @@ func _deep_equal(a, b) -> bool:
 func _connect_signal(obj: Object, entry: Dictionary, sig: String) -> void:
 	var wr = weakref(obj)
 	var cat: int = entry.category
-	var c := func():
+	var c := func(...args: Array):
 		var o = wr.get_ref()
 		if o == null:
 			return
-		_log("[Debug] %s.%s fired" % [_label(o), sig], cat)
+		_log("[Debug] %s.%s fired %s" % [_label(o), sig, _jsonable(args)], cat,
+			"signal", {"source": _label(o), "signal": sig, "args": _jsonable(args)})
 	obj.connect(sig, c)
 	entry.conns[sig] = c
 
@@ -393,6 +539,8 @@ func _scan_node_for_resources(node: Node, visited: Dictionary) -> void:
 		_scan_node_for_resources(child, visited)
 
 func _discover_value(value, visited: Dictionary) -> void:
+	if typeof(value) == TYPE_OBJECT and not is_instance_valid(value):
+		return
 	if value is Resource:
 		_discover_resource(value, visited)
 	elif value is Array:
@@ -428,6 +576,10 @@ func _build_hud() -> void:
 	_hud_panel = PanelContainer.new()
 	_hud_panel.position = Vector2(10, 10)
 	_hud_layer.add_child(_hud_panel)
+	var back := StyleBoxFlat.new()
+	back.bg_color = Color(0.05, 0.05, 0.07, 0.96)
+	back.set_content_margin_all(8)
+	_hud_panel.add_theme_stylebox_override("panel", back)
 
 	var vbox := VBoxContainer.new()
 	_hud_panel.add_child(vbox)
@@ -458,14 +610,14 @@ func _refresh_hud() -> void:
 	if not _hud_layer or not _hud_layer.visible:
 		return
 	var mem: float = Performance.get_monitor(Performance.MEMORY_STATIC) / 1048576.0
-	var nodes: int = Performance.get_monitor(Performance.OBJECT_NODE_COUNT)
+	var nodes := int(Performance.get_monitor(Performance.OBJECT_NODE_COUNT))
 	var state_txt := "PAUSED" if paused else ("ON" if enabled else "OFF")
 	var txt := "[b]Debug[/b] [%s]\n" % state_txt
 	txt += "FPS: %.0f  Mem: %.1fMB  Nodes: %d\n" % [_fps, mem, nodes]
 	txt += "Watchers: %d  Log: %d  Cat: 0x%04X\n" % [_watcher_order.size(), _log_count, categories]
 	var start = max(0, _log_entries.size() - 5)
 	for i in range(start, _log_entries.size()):
-		txt += "> %s\n" % _log_entries[i].msg
+		txt += "> %s\n" % str(_log_entries[i].msg).replace("[", "[lb]")
 	_hud_label.text = txt
 
 # =====================================================================
